@@ -145,6 +145,7 @@ inline fun ListItem(
     trailingContent: @Composable RowScope.() -> Unit = {},
     isSelected: Boolean? = false,
     isActive: Boolean = false,
+    isEnhanced: Boolean = false,
     isAvailable: Boolean = true,
 ) {
     Row(
@@ -165,6 +166,12 @@ inline fun ListItem(
                 .padding(horizontal = 8.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(color = MaterialTheme.colorScheme.inversePrimary.copy(alpha = 0.4f))
+        } else if (isEnhanced) {
+            modifier // enhanced recommendation
+                .height(ListItemHeight)
+                .padding(horizontal = 8.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f))
         } else {
             modifier // default
                 .height(ListItemHeight)
@@ -232,6 +239,7 @@ fun ListItem(
     trailingContent: @Composable RowScope.() -> Unit = {},
     isSelected: Boolean? = false,
     isActive: Boolean = false,
+    isEnhanced: Boolean = false,
 ) = ListItem(
     title = title,
     subtitle = {
@@ -250,7 +258,8 @@ fun ListItem(
     trailingContent = trailingContent,
     modifier = modifier,
     isSelected = isSelected,
-    isActive = isActive
+    isActive = isActive,
+    isEnhanced = isEnhanced
 )
 
 // merge badges and subtitle text and pass to basic list item
@@ -264,6 +273,7 @@ fun ListItem(
     trailingContent: @Composable RowScope.() -> Unit = {},
     isSelected: Boolean? = false,
     isActive: Boolean = false,
+    isEnhanced: Boolean = false,
 ) = ListItem(
     title = title,
     subtitle = {
@@ -283,7 +293,8 @@ fun ListItem(
     trailingContent = trailingContent,
     modifier = modifier,
     isSelected = isSelected,
-    isActive = isActive
+    isActive = isActive,
+    isEnhanced = isEnhanced
 )
 
 @Composable
@@ -933,6 +944,7 @@ fun MediaMetadataListItem(
     modifier: Modifier = Modifier,
     isSelected: Boolean = false,
     isActive: Boolean = false,
+    isEnhanced: Boolean = false,
     isPlaying: Boolean = false,
     trailingContent: @Composable RowScope.() -> Unit = {},
 ) {
@@ -956,7 +968,9 @@ fun MediaMetadataListItem(
                 )
             )
         },
-        badges = { if (mediaMetadata.explicit) Icon.Explicit()},
+        badges = { 
+            if (mediaMetadata.explicit) Icon.Explicit()
+        },
         thumbnailContent = {
             ItemThumbnail(
                 thumbnailUrl = mediaMetadata.thumbnailUrl,
@@ -970,7 +984,8 @@ fun MediaMetadataListItem(
         },
         trailingContent = trailingContent,
         modifier = modifier,
-        isActive = isActive
+        isActive = isActive,
+        isEnhanced = isEnhanced
     )
 }
 
@@ -982,6 +997,7 @@ fun YouTubeListItem(
     albumIndex: Int? = null,
     isSelected: Boolean = false,
     isActive: Boolean = false,
+    isEnhanced: Boolean = false,
     isPlaying: Boolean = false,
     isSwipeable: Boolean = true,
     trailingContent: @Composable RowScope.() -> Unit = {},
@@ -1036,7 +1052,8 @@ fun YouTubeListItem(
             },
             trailingContent = trailingContent,
             modifier = modifier,
-            isActive = isActive
+            isActive = isActive,
+            isEnhanced = isEnhanced
         )
     }
 

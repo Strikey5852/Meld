@@ -830,14 +830,13 @@ fun Queue(
                         }
 
                         val content: @Composable () -> Unit = {
-                            Row(
-                                horizontalArrangement = Arrangement.Center,
-                                modifier = Modifier.animateItem(),
-                            ) {
+                            val isEnhanced = window.mediaItem.metadata!!.isEnhanced
+                            Box(modifier = Modifier.fillMaxWidth().background(background)) {
                                 MediaMetadataListItem(
                                     mediaMetadata = window.mediaItem.metadata!!,
                                     isSelected = false,
                                     isActive = isActive,
+                                    isEnhanced = isEnhanced && !isActive,
                                     isPlaying = isPlaying && isActive,
                                     trailingContent = {
                                         if (inSelectMode) {
@@ -887,8 +886,6 @@ fun Queue(
                                     },
                                     modifier =
                                         Modifier
-                                            .fillMaxWidth()
-                                            .background(background)
                                             .combinedClickable(
                                                 onClick = {
                                                     if (inSelectMode) {

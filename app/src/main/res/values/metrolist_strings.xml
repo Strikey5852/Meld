@@ -1090,7 +1090,20 @@
     <string name="time_transfer_convert">Convert</string>
     <string name="song_dropdown_more_results">Keep typing to narrow results (%d more)</string>
 
+    <!-- Playlist Enhance -->
+    <string name="enhance">Enhance</string>
+    <string name="enhance_desc">Mix in recommended tracks</string>
+    <string name="enable_playlist_enhance">Enhance Playlists</string>
+    <string name="enable_playlist_enhance_desc">Mix recommended tracks into your playlist</string>
+    <string name="enhance_interval">Frequency</string>
+    <string name="enhance_interval_desc">1 recommended track every %1$d song(s)</string>
+    <string name="recommended_for_you">Recommended for you</string>
+    <string name="refresh_recommendations">Refresh recommendations</string>
+    <string name="enhance_failed">Could not load recommendations. Please try again.</string>
+    
     <!-- Accessibility -->
+    <string name="decrease">Decrease</string>
+    <string name="increase">Increase</string>
     <string name="back">Back</string>
     <string name="clear_search">Clear search</string>
     <string name="close_chip">Close</string>

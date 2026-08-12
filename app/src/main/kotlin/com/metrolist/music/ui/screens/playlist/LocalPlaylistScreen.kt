@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +40,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -113,7 +116,10 @@ import com.metrolist.music.LocalPlayerConnection
 import com.metrolist.music.LocalSyncUtils
 import com.metrolist.music.R
 import com.metrolist.music.constants.DarkModeKey
+import com.metrolist.music.constants.EnablePlaylistEnhanceKey
 import com.metrolist.music.constants.PlaylistEditLockKey
+import com.metrolist.music.constants.PlaylistEnhanceIntervalKey
+import com.metrolist.music.constants.PlaylistEnhanceStateKey
 import com.metrolist.music.constants.PlaylistSongSortDescendingKey
 import com.metrolist.music.constants.PlaylistSongSortType
 import com.metrolist.music.constants.PlaylistSongSortTypeKey
@@ -134,8 +140,10 @@ import com.metrolist.music.ui.component.IconButton
 import com.metrolist.music.ui.component.LocalMenuState
 import com.metrolist.music.ui.component.OverlayEditButton
 import com.metrolist.music.ui.component.SongListItem
+import com.metrolist.music.ui.component.YouTubeListItem
 import com.metrolist.music.ui.component.SortHeader
 import com.metrolist.music.ui.component.TextFieldDialog
+import com.metrolist.music.utils.PlaylistEnhancer
 import com.metrolist.music.ui.menu.CustomThumbnailMenu
 import com.metrolist.music.ui.menu.LocalPlaylistMenu
 import com.metrolist.music.ui.menu.SelectionSongMenu
@@ -147,6 +155,13 @@ import com.metrolist.music.utils.rememberEnumPreference
 import com.metrolist.music.utils.rememberPreference
 import com.metrolist.music.utils.reportException
 import com.metrolist.music.viewmodels.LocalPlaylistViewModel
+import org.json.JSONArray
+import org.json.JSONObject
+import androidx.datastore.preferences.core.edit
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import com.metrolist.music.utils.dataStore
 import com.yalantis.ucrop.UCrop
 import io.ktor.client.plugins.ClientRequestException
 import kotlinx.coroutines.Dispatchers
@@ -156,6 +171,81 @@ import kotlinx.coroutines.withContext
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import java.time.LocalDateTime
+
+/**
+ * Serializes a [SongItem] to a [JSONObject] for persistence in DataStore.
+ *
+ * Stores the complete song metadata (id, title, artists, album, duration,
+ * thumbnail, etc.) so that enhanced recommendations survive app restarts
+ * without needing to re-fetch from YouTube.
+ */
+private fun songItemToJson(item: com.metrolist.innertube.models.SongItem): JSONObject {
+    val artists = JSONArray()
+    for (artist in item.artists) {
+        artists.put(JSONObject().apply {
+            put("name", artist.name)
+            put("id", artist.id ?: "")
+        })
+    }
+    val album = item.album?.let {
+        JSONObject().apply {
+            put("name", it.name)
+            put("id", it.id)
+        }
+    }
+    return JSONObject().apply {
+        put("id", item.id)
+        put("title", item.title)
+        put("artists", artists)
+        if (album != null) put("album", album)
+        put("duration", item.duration ?: JSONObject.NULL)
+        put("thumbnail", item.thumbnail)
+        put("explicit", item.explicit)
+        put("musicVideoType", item.musicVideoType ?: "")
+        put("isEpisode", item.isEpisode)
+        put("setVideoId", item.setVideoId ?: "")
+    }
+}
+
+/**
+ * Deserializes a [SongItem] from a [JSONObject] previously persisted by [songItemToJson].
+ *
+ * Used to restore cached recommendations from DataStore on screen load,
+ * avoiding redundant YouTube API calls on every app restart.
+ */
+private fun songItemFromJson(json: JSONObject): com.metrolist.innertube.models.SongItem {
+    val artistsArr = json.optJSONArray("artists")
+    val artists = if (artistsArr != null) {
+        (0 until artistsArr.length()).map {
+            val a = artistsArr.getJSONObject(it)
+            com.metrolist.innertube.models.Artist(
+                name = a.getString("name"),
+                id = a.optString("id", null)
+            )
+        }
+    } else emptyList()
+
+    val albumObj = json.optJSONObject("album")
+    val album = albumObj?.let {
+        com.metrolist.innertube.models.Album(
+            name = it.getString("name"),
+            id = it.getString("id")
+        )
+    }
+
+    return com.metrolist.innertube.models.SongItem(
+        id = json.getString("id"),
+        title = json.getString("title"),
+        artists = artists,
+        album = album,
+        duration = if (json.has("duration") && !json.isNull("duration")) json.getInt("duration") else null,
+        thumbnail = json.optString("thumbnail", ""),
+        explicit = json.optBoolean("explicit", false),
+        musicVideoType = json.optString("musicVideoType", null),
+        isEpisode = json.optBoolean("isEpisode", false),
+        setVideoId = json.optString("setVideoId", null),
+    )
+}
 
 @SuppressLint("RememberReturnType")
 @OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
@@ -175,10 +265,6 @@ fun LocalPlaylistScreen(
     val playlist by viewModel.playlist.collectAsState()
     val songs by viewModel.playlistSongs.collectAsState()
     val mutableSongs = remember { mutableStateListOf<PlaylistSong>() }
-    val playlistLength =
-        remember(songs) {
-            songs.fastSumBy { it.song.song.duration }
-        }
     val (sortType, onSortTypeChange) =
         rememberEnumPreference(
             PlaylistSongSortTypeKey,
@@ -190,6 +276,13 @@ fun LocalPlaylistScreen(
             true,
         )
     var locked by rememberPreference(PlaylistEditLockKey, defaultValue = true)
+    val enhanceInterval by rememberPreference(PlaylistEnhanceIntervalKey, defaultValue = 3)
+    val enableEnhance by rememberPreference(EnablePlaylistEnhanceKey, defaultValue = true)
+    var isEnhanced by rememberSaveable { mutableStateOf(false) }
+    var enhancedRecommendations by remember { mutableStateOf<List<com.metrolist.innertube.models.SongItem>>(emptyList()) }
+    var isLoadingEnhancements by remember { mutableStateOf(false) }
+    var enhanceRefreshKey by remember { mutableIntStateOf(0) }
+    var effectiveEnhanceInterval by remember { mutableIntStateOf(3) }
 
     val coroutineScope = rememberCoroutineScope()
     val syncUtils = LocalSyncUtils.current
@@ -253,6 +346,121 @@ fun LocalPlaylistScreen(
     }
 
     val editable: Boolean = playlist?.playlist?.isEditable == true
+
+    // --- Enhance state persistence (DataStore) ---
+    // On screen load, restore the enhance toggle state and cached recommendations
+    // from DataStore. The data is stored as a JSON object mapping playlistId to an
+    // object with "interval" and "recommendations" fields, so recommendations and
+    // their spacing survive app restarts without re-fetching from YouTube.
+    val playlistId = viewModel.playlistId
+    val cachedEnhanceState = remember { mutableStateOf("") }
+    LaunchedEffect(playlistId) {
+        val raw = context.dataStore.data.first()[PlaylistEnhanceStateKey] ?: ""
+        cachedEnhanceState.value = raw
+        if (raw.isNotEmpty() && raw.startsWith("{")) {
+            val root = JSONObject(raw)
+            if (root.has(playlistId)) {
+                isEnhanced = true
+                val entry = root.get(playlistId)
+                if (entry is JSONObject) {
+                    // New format: { "interval": N, "recommendations": [...] }
+                    effectiveEnhanceInterval = entry.optInt("interval", 3)
+                    val arr = entry.getJSONArray("recommendations")
+                    enhancedRecommendations = (0 until arr.length()).map { songItemFromJson(arr.getJSONObject(it)) }
+                } else if (entry is JSONArray) {
+                    // Legacy format: just an array of recommendations
+                    effectiveEnhanceInterval = 3
+                    enhancedRecommendations = (0 until entry.length()).map { songItemFromJson(entry.getJSONObject(it)) }
+                }
+            }
+        }
+    }
+
+    // Persist enhance state and cached recommendations when state changes.
+    // Uses a write-if-changed strategy: compares the computed JSON string against
+    // the cached raw value to avoid unnecessary DataStore writes on every recomposition.
+    // Stores the interval used at fetch time so spacing is preserved across restarts.
+    LaunchedEffect(isEnhanced, enhancedRecommendations, effectiveEnhanceInterval) {
+        withContext(Dispatchers.IO) {
+            val raw = context.dataStore.data.first()[PlaylistEnhanceStateKey] ?: "{}"
+            val newRaw = if (isEnhanced && enhancedRecommendations.isNotEmpty()) {
+                val root = if (raw.isNotEmpty() && raw.startsWith("{")) {
+                    JSONObject(raw)
+                } else {
+                    JSONObject()
+                }
+                val entry = JSONObject().apply {
+                    put("interval", effectiveEnhanceInterval)
+                    put("recommendations", JSONArray(enhancedRecommendations.map { songItemToJson(it) }))
+                }
+                root.put(playlistId, entry)
+                root.toString()
+            } else {
+                val root = if (raw.isNotEmpty() && raw.startsWith("{")) {
+                    JSONObject(raw)
+                } else {
+                    JSONObject()
+                }
+                root.remove(playlistId)
+                root.toString()
+            }
+            // Skip write if nothing changed
+            if (newRaw == raw) return@withContext
+            context.dataStore.edit { prefs ->
+                prefs[PlaylistEnhanceStateKey] = newRaw
+            }
+        }
+    }
+
+    val onRefreshEnhance: () -> Unit = {
+        enhancedRecommendations = emptyList()
+        enhanceRefreshKey++
+    }
+
+    LaunchedEffect(isEnhanced, enhanceRefreshKey, enableEnhance, songs) {
+        if (enableEnhance && isEnhanced && songs.isNotEmpty() && enhancedRecommendations.isEmpty()) {
+            effectiveEnhanceInterval = enhanceInterval
+            isLoadingEnhancements = true
+            val existingIds = songs.map { it.song.id }.toSet()
+            val existingSongKeys = songs.map { song ->
+                song.song.song.title.trim().lowercase() to (song.song.artists.firstOrNull()?.name?.trim()?.lowercase() ?: "")
+            }.toSet()
+            val ytSongs = songs.mapNotNull { song ->
+                com.metrolist.innertube.models.SongItem(
+                    id = song.song.id,
+                    title = song.song.song.title,
+                    artists = song.song.artists.map { a -> com.metrolist.innertube.models.Artist(name = a.name, id = a.id) },
+                    thumbnail = song.song.thumbnailUrl ?: "",
+                )
+            }
+            // Ensure at least 1 recommendation slot so small playlists still get enhanced
+            val recLimit = (songs.size / enhanceInterval).coerceAtLeast(1)
+            val recommendations = PlaylistEnhancer.getYouTubeRecommendations(
+                songs = ytSongs,
+                existingIds = existingIds,
+                limit = recLimit * 2,
+            )
+            val deduped = PlaylistEnhancer.deduplicateByStrippedTitle(
+                items = recommendations,
+                titleExtractor = { it.title },
+                artistExtractor = { it.artists.firstOrNull()?.name ?: "" },
+                existingSongKeys = existingSongKeys,
+            )
+            val limited = PlaylistEnhancer.limitByArtist(
+                items = deduped,
+                targetCount = recLimit,
+                keyExtractor = { it.artists.firstOrNull()?.name ?: "" },
+            )
+            val trimmed = limited.take(recLimit)
+            enhancedRecommendations = PlaylistEnhancer.scatterByArtist(trimmed) {
+                it.artists.firstOrNull()?.name ?: ""
+            }
+            isLoadingEnhancements = false
+            if (enhancedRecommendations.isEmpty()) {
+                snackbarHostState.showSnackbar(context.getString(R.string.enhance_failed))
+            }
+        }
+    }
 
     LaunchedEffect(songs) {
         selection.fastForEachReversed { mapId ->
@@ -481,6 +689,29 @@ fun LocalPlaylistScreen(
         }
     }
 
+    val displayItems = remember(isEnhanced, mutableSongs.toList(), enhancedRecommendations, effectiveEnhanceInterval, isSearching, filteredSongs, enableEnhance) {
+        if (enableEnhance && isEnhanced && enhancedRecommendations.isNotEmpty() && mutableSongs.isNotEmpty() && !isSearching) {
+            val result = mutableListOf<Any>()
+            var recIndex = 0
+            for ((i, song) in mutableSongs.withIndex()) {
+                result.add(song)
+                if ((i + 1) % effectiveEnhanceInterval == 0) {
+                    if (recIndex < enhancedRecommendations.size) {
+                        result.add(enhancedRecommendations[recIndex])
+                        recIndex++
+                    }
+                }
+            }
+            while (recIndex < enhancedRecommendations.size) {
+                result.add(enhancedRecommendations[recIndex])
+                recIndex++
+            }
+            result
+        } else {
+            (if (isSearching) filteredSongs else mutableSongs.toList()).toMutableList()
+        }
+    }
+
     Box(
         modifier = Modifier.fillMaxSize(),
     ) {
@@ -509,6 +740,16 @@ fun LocalPlaylistScreen(
                                 onStartSearch = { isSearching = true },
                                 snackbarHostState = snackbarHostState,
                                 modifier = Modifier.animateItem(),
+                                isEnhanced = isEnhanced,
+                                onToggleEnhance = { isEnhanced = !isEnhanced },
+                                onRefreshEnhance = onRefreshEnhance,
+                                isLoadingEnhancements = isLoadingEnhancements,
+                                enhancedItems = if (isEnhanced && enhancedRecommendations.isNotEmpty()) {
+                                    displayItems
+                                } else {
+                                    emptyList()
+                                },
+                                enhanceInterval = enhanceInterval,
                             )
                         }
                     }
@@ -553,184 +794,292 @@ fun LocalPlaylistScreen(
                 }
             }
 
-            val displayedSongs = if (isSearching) filteredSongs else mutableSongs
-
             itemsIndexed(
-                items = displayedSongs,
-                key = { _, song -> song.map.id },
-            ) { index, song ->
-                ReorderableItem(
-                    state = reorderableState,
-                    key = song.map.id,
-                ) {
-                    val currentItem by rememberUpdatedState(song)
+                items = displayItems,
+                key = { _, item ->
+                    when (item) {
+                        is PlaylistSong -> "original_${item.map.id}"
+                        is SongItem -> "recommended_${item.id}"
+                        else -> "unknown_${item.hashCode()}"
+                    }
+                },
+            ) { index, item ->
+                when (item) {
+                    is PlaylistSong -> {
+                        val song = item
+                        ReorderableItem(
+                            state = reorderableState,
+                            key = song.map.id,
+                        ) {
+                            val currentItem by rememberUpdatedState(song)
 
-                    fun deleteFromPlaylist() {
-                        // Capture values before deletion — DB entry will be gone afterwards
-                        val browseId = playlist?.playlist?.browseId
-                        val setVideoId = currentItem.map.setVideoId
-                        val songId = currentItem.map.songId
-                        val playlistId = currentItem.map.playlistId
+                            fun deleteFromPlaylist() {
+                                val browseId = playlist?.playlist?.browseId
+                                val setVideoId = currentItem.map.setVideoId
+                                val songId = currentItem.map.songId
+                                val playlistId = currentItem.map.playlistId
 
-                        database.transaction {
-                            move(playlistId, currentItem.map.position, Int.MAX_VALUE)
-                            delete(currentItem.map.copy(position = Int.MAX_VALUE))
-                        }
+                                database.transaction {
+                                    move(playlistId, currentItem.map.position, Int.MAX_VALUE)
+                                    delete(currentItem.map.copy(position = Int.MAX_VALUE))
+                                }
 
-                        if (browseId != null) {
-                            syncUtils.scheduleRemoveFromPlaylist(
-                                browseId,
-                                songId,
-                                playlistId
-                            ) {
-                                var setVideoId: String? = setVideoId  // already captured before deletion
-                                if (setVideoId == null) {
-                                    for (attempt in 0 until 10) {
-                                        setVideoId = database.getSetVideoId(songId)?.setVideoId
-                                        if (setVideoId != null) break
-                                        delay(3_000L)
+                                if (browseId != null) {
+                                    syncUtils.scheduleRemoveFromPlaylist(
+                                        browseId,
+                                        songId,
+                                        playlistId
+                                    ) {
+                                        var setVideoId: String? = setVideoId
+                                        if (setVideoId == null) {
+                                            for (attempt in 0 until 10) {
+                                                setVideoId = database.getSetVideoId(songId)?.setVideoId
+                                                if (setVideoId != null) break
+                                                delay(3_000L)
+                                            }
+                                        }
+                                        setVideoId
                                     }
                                 }
-                                setVideoId
+                            }
+
+                            val swipeRemoveEnabled by rememberPreference(SwipeToRemoveSongKey, defaultValue = false)
+                            val dismissBoxState =
+                                rememberSwipeToDismissBoxState(
+                                    positionalThreshold = { totalDistance -> totalDistance },
+                                )
+                            var processedDismiss by remember { mutableStateOf(false) }
+                            LaunchedEffect(dismissBoxState.currentValue) {
+                                val dv = dismissBoxState.currentValue
+                                if (swipeRemoveEnabled && !processedDismiss && (
+                                        dv == SwipeToDismissBoxValue.StartToEnd ||
+                                            dv == SwipeToDismissBoxValue.EndToStart
+                                    )
+                                ) {
+                                    processedDismiss = true
+                                    deleteFromPlaylist()
+                                }
+                                if (dv == SwipeToDismissBoxValue.Settled) {
+                                    processedDismiss = false
+                                }
+                            }
+
+                            val onCheckedChange: (Boolean) -> Unit = {
+                                if (it) {
+                                    selection.add(song.map.id)
+                                } else {
+                                    selection.remove(Integer.valueOf(song.map.id))
+                                }
+                            }
+
+                            val content: @Composable () -> Unit = {
+                                SongListItem(
+                                    song = song.song,
+                                    isActive = song.song.id == mediaMetadata?.id,
+                                    isPlaying = isPlaying,
+                                    showInLibraryIcon = true,
+                                    trailingContent = {
+                                        if (inSelectMode) {
+                                            Checkbox(
+                                                checked = selection.contains(song.map.id),
+                                                onCheckedChange = onCheckedChange,
+                                            )
+                                        } else {
+                                            IconButton(
+                                                onClick = {
+                                                    menuState.show {
+                                                        SongMenu(
+                                                            originalSong = song.song,
+                                                            playlistSong = song,
+                                                            playlistBrowseId = playlist?.playlist?.browseId,
+                                                            navController = navController,
+                                                            onDismiss = menuState::dismiss,
+                                                        )
+                                                    }
+                                                },
+                                            ) {
+                                                Icon(
+                                                    painter = painterResource(R.drawable.more_vert),
+                                                    contentDescription = null,
+                                                )
+                                            }
+
+                                            if (sortType == PlaylistSongSortType.CUSTOM && !locked && !inSelectMode && !isSearching && editable) {
+                                                IconButton(
+                                                    onClick = { },
+                                                    modifier = Modifier.draggableHandle(),
+                                                ) {
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.drag_handle),
+                                                        contentDescription = null,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                    modifier =
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (inSelectMode) {
+                                                        onCheckedChange(!selection.contains(song.map.id))
+                                                    } else if (song.song.id == mediaMetadata?.id) {
+                                                        playerConnection.togglePlayPause()
+                                                    } else {
+                                                        val originalIndex = displayItems.indexOfFirst {
+                                                            it is PlaylistSong && it.map.id == song.map.id
+                                                        }.coerceAtLeast(0)
+                                                        playerConnection.playQueue(
+                                                            ListQueue(
+                                                                title = playlist!!.playlist.name,
+                                                                items = displayItems.mapNotNull { item ->
+                                                                    when (item) {
+                                                                        is PlaylistSong -> item.song.toMediaItem()
+                                                                        is SongItem -> item.toMediaItem(isEnhanced = true)
+                                                                        else -> null
+                                                                    }
+                                                                },
+                                                                startIndex = originalIndex,
+                                                            ),
+                                                        )
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    if (!inSelectMode) {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        inSelectMode = true
+                                                        onCheckedChange(true)
+                                                        selectionAnchorMapId = song.map.id
+                                                    } else {
+                                                        val anchorIndex =
+                                                            selectionAnchorMapId?.let { anchorMapId ->
+                                                                displayItems.indexOfFirst { it is PlaylistSong && it.map.id == anchorMapId }
+                                                            } ?: -1
+
+                                                        if (anchorIndex == -1) {
+                                                            onCheckedChange(true)
+                                                            selectionAnchorMapId = song.map.id
+                                                        } else {
+                                                            val range = if (anchorIndex <= index) anchorIndex..index else index..anchorIndex
+                                                            for (rangeIndex in range) {
+                                                                val rangeItem = displayItems[rangeIndex] as? PlaylistSong
+                                                                if (rangeItem != null) {
+                                                                    val rangeMapId = rangeItem.map.id
+                                                                    if (rangeMapId !in selection) {
+                                                                        selection.add(rangeMapId)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            ),
+                                )
+                            }
+
+                            if (locked || inSelectMode || !swipeRemoveEnabled) {
+                                Box(modifier = Modifier.animateItem()) {
+                                    content()
+                                }
+                            } else {
+                                SwipeToDismissBox(
+                                    state = dismissBoxState,
+                                    backgroundContent = {},
+                                    modifier = Modifier.animateItem(),
+                                ) {
+                                    content()
+                                }
                             }
                         }
                     }
 
-                    val swipeRemoveEnabled by rememberPreference(SwipeToRemoveSongKey, defaultValue = false)
-                    val dismissBoxState =
-                        rememberSwipeToDismissBoxState(
-                            positionalThreshold = { totalDistance -> totalDistance },
-                        )
-                    var processedDismiss by remember { mutableStateOf(false) }
-                    LaunchedEffect(dismissBoxState.currentValue) {
-                        val dv = dismissBoxState.currentValue
-                        if (swipeRemoveEnabled && !processedDismiss && (
-                                dv == SwipeToDismissBoxValue.StartToEnd ||
-                                    dv == SwipeToDismissBoxValue.EndToStart
-                            )
-                        ) {
-                            processedDismiss = true
-                            deleteFromPlaylist()
-                        }
-                        if (dv == SwipeToDismissBoxValue.Settled) {
-                            processedDismiss = false
-                        }
-                    }
+                    is SongItem -> {
+                        val songItem = item
+                        val isActive = mediaMetadata?.id == songItem.id
 
-                    val onCheckedChange: (Boolean) -> Unit = {
-                        if (it) {
-                            selection.add(song.map.id)
-                        } else {
-                            selection.remove(Integer.valueOf(song.map.id))
-                        }
-                    }
-
-                    val content: @Composable () -> Unit = {
-                        SongListItem(
-                            song = song.song,
-                            isActive = song.song.id == mediaMetadata?.id,
+                        YouTubeListItem(
+                            item = songItem,
+                            isActive = isActive,
+                            isEnhanced = !isActive,
                             isPlaying = isPlaying,
-                            showInLibraryIcon = true,
-                            trailingContent = {
-                                if (inSelectMode) {
-                                    Checkbox(
-                                        checked = selection.contains(song.map.id),
-                                        onCheckedChange = onCheckedChange,
-                                    )
-                                } else {
-                                    IconButton(
-                                        onClick = {
-                                            menuState.show {
-                                                SongMenu(
-                                                    originalSong = song.song,
-                                                    playlistSong = song,
-                                                    playlistBrowseId = playlist?.playlist?.browseId,
-                                                    navController = navController,
-                                                    onDismiss = menuState::dismiss,
-                                                )
-                                            }
-                                        },
-                                    ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.more_vert),
-                                            contentDescription = null,
-                                        )
-                                    }
-
-                                    if (sortType == PlaylistSongSortType.CUSTOM && !locked && !inSelectMode && !isSearching && editable) {
+                            isSelected = false,
+                            modifier =
+                                Modifier
+                                    .animateItem()
+                                    .combinedClickable(
+                                            onClick = {
+                                                if (songItem.id == mediaMetadata?.id) {
+                                                    playerConnection.togglePlayPause()
+                                                } else {
+                                                    playerConnection.playQueue(
+                                                        ListQueue(
+                                                            title = playlist!!.playlist.name,
+                                                            items = displayItems.mapNotNull { item ->
+                                                                when (item) {
+                                                                    is PlaylistSong -> item.song.toMediaItem()
+                                                                    is SongItem -> item.toMediaItem(isEnhanced = true)
+                                                                    else -> null
+                                                                }
+                                                            },
+                                                            startIndex = index,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                            onLongClick = {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            },
+                                        ),
+                                trailingContent = {
+                                    Row {
                                         IconButton(
-                                            onClick = { },
-                                            modifier = Modifier.draggableHandle(),
+                                            onClick = {
+                                                coroutineScope.launch(Dispatchers.IO) {
+                                                    val currentPlaylist = playlist ?: return@launch
+                                                    try {
+                                                        database.insert(songItem.toMediaMetadata())
+                                                    } catch (_: Exception) {
+                                                        // Song may already exist — that's fine
+                                                    }
+                                                    database.addSongToPlaylist(currentPlaylist, listOf(songItem.id))
+                                                    // Sync to YouTube if the playlist is synced
+                                                    currentPlaylist.playlist.browseId?.let { browseId ->
+                                                        syncUtils.registerPendingAdd(browseId, songItem.id)
+                                                        try {
+                                                            YouTube.addToPlaylist(browseId, songItem.id)
+                                                        } finally {
+                                                            syncUtils.unregisterPendingAdd(browseId, songItem.id)
+                                                        }
+                                                    }
+                                                    withContext(Dispatchers.Main) {
+                                                        snackbarHostState.showSnackbar(
+                                                            context.getString(R.string.added_to_playlist)
+                                                        )
+                                                    }
+                                                }
+                                            },
                                         ) {
                                             Icon(
-                                                painter = painterResource(R.drawable.drag_handle),
+                                                painter = painterResource(R.drawable.add),
                                                 contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                enhancedRecommendations = enhancedRecommendations.filter { it.id != songItem.id }
+                                            },
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.close),
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
                                     }
-                                }
-                            },
-                            modifier =
-                                Modifier
-                                    .fillMaxWidth()
-                                    .combinedClickable(
-                                        onClick = {
-                                            if (inSelectMode) {
-                                                onCheckedChange(!selection.contains(song.map.id))
-                                            } else if (song.song.id == mediaMetadata?.id) {
-                                                playerConnection.togglePlayPause()
-                                            } else {
-                                                playerConnection.playQueue(
-                                                    ListQueue(
-                                                        title = playlist!!.playlist.name,
-                                                        items = songs.map { it.song.toMediaItem() },
-                                                        startIndex = songs.indexOfFirst { it.map.id == song.map.id },
-                                                    ),
-                                                )
-                                            }
-                                        },
-                                        onLongClick = {
-                                            if (!inSelectMode) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                inSelectMode = true
-                                                onCheckedChange(true)
-                                                selectionAnchorMapId = song.map.id
-                                            } else {
-                                                val anchorIndex =
-                                                    selectionAnchorMapId?.let { anchorMapId ->
-                                                        displayedSongs.indexOfFirst { it.map.id == anchorMapId }
-                                                    } ?: -1
-
-                                                if (anchorIndex == -1) {
-                                                    onCheckedChange(true)
-                                                    selectionAnchorMapId = song.map.id
-                                                } else {
-                                                    val range = if (anchorIndex <= index) anchorIndex..index else index..anchorIndex
-                                                    for (rangeIndex in range) {
-                                                        val rangeMapId = displayedSongs[rangeIndex].map.id
-                                                        if (rangeMapId !in selection) {
-                                                            selection.add(rangeMapId)
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    ),
-                        )
-                    }
-
-                    if (locked || inSelectMode || !swipeRemoveEnabled) {
-                        Box(modifier = Modifier.animateItem()) {
-                            content()
-                        }
-                    } else {
-                        SwipeToDismissBox(
-                            state = dismissBoxState,
-                            backgroundContent = {},
-                            modifier = Modifier.animateItem(),
-                        ) {
-                            content()
-                        }
+                                },
+                            )
                     }
                 }
             }
@@ -851,7 +1200,6 @@ fun LocalPlaylistScreen(
                         )
                     }
                 } else if (!isSearching) {
-                    // Only search button remains in TopAppBar
                     IconButton(
                         onClick = { isSearching = true },
                     ) {
@@ -884,6 +1232,12 @@ fun LocalPlaylistHeader(
     onStartSearch: () -> Unit,
     snackbarHostState: SnackbarHostState,
     modifier: Modifier,
+    isEnhanced: Boolean = false,
+    onToggleEnhance: () -> Unit = {},
+    onRefreshEnhance: () -> Unit = {},
+    isLoadingEnhancements: Boolean = false,
+    enhancedItems: List<Any> = emptyList(),
+    enhanceInterval: Int = 3,
 ) {
     val playerConnection = LocalPlayerConnection.current ?: return
     val context = LocalContext.current
@@ -978,7 +1332,6 @@ fun LocalPlaylistHeader(
                     overrideThumbnail.value = uri.toString()
                     isCustomThumbnail = true
 
-                    // Update the database with the new thumbnail
                     database.query {
                         update(playlist.playlist.copy(thumbnailUrl = uri.toString()))
                     }
@@ -994,7 +1347,6 @@ fun LocalPlaylistHeader(
                             overrideThumbnail.value = newThumbnailUrl
                             isCustomThumbnail = true
 
-                            // Update the database with the new thumbnail URL
                             database.query {
                                 update(playlist.playlist.copy(thumbnailUrl = newThumbnailUrl))
                             }
@@ -1061,7 +1413,6 @@ fun LocalPlaylistHeader(
                 )
             }
         }
-        // Playlist Thumbnail(s) - Large centered with shadow
         Box(
             modifier = Modifier.padding(top = 8.dp, bottom = 20.dp),
         ) {
@@ -1244,7 +1595,6 @@ fun LocalPlaylistHeader(
             }
         }
 
-        // Playlist Name
         Text(
             text = playlist.playlist.name,
             style = MaterialTheme.typography.headlineSmall,
@@ -1257,7 +1607,6 @@ fun LocalPlaylistHeader(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Metadata - Song Count • Duration
         val songCount =
             if (playlist.songCount == 0 && playlist.playlist.remoteSongCount != null) {
                 playlist.playlist.remoteSongCount
@@ -1279,7 +1628,6 @@ fun LocalPlaylistHeader(
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        // Action Buttons Row
         Row(
             modifier =
                 Modifier
@@ -1288,15 +1636,51 @@ fun LocalPlaylistHeader(
             horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Shuffle Button - Smaller secondary button
             Surface(
                 onClick = {
-                    playerConnection.playQueue(
-                        ListQueue(
-                            title = playlist.playlist.name,
-                            items = songs.shuffled().map { it.song.toMediaItem() },
-                        ),
-                    )
+                    if (isEnhanced && enhancedItems.isNotEmpty()) {
+                        val originals = mutableListOf<PlaylistSong>()
+                        val recommendations = mutableListOf<SongItem>()
+                        for (item in enhancedItems) {
+                            when (item) {
+                                is PlaylistSong -> originals.add(item)
+                                is SongItem -> recommendations.add(item)
+                            }
+                        }
+                        originals.shuffle()
+                        val shuffledItems = mutableListOf<Any>()
+                        var recIndex = 0
+                        for ((i, song) in originals.withIndex()) {
+                            shuffledItems.add(song)
+                            if ((i + 1) % enhanceInterval == 0 && recIndex < recommendations.size) {
+                                shuffledItems.add(recommendations[recIndex])
+                                recIndex++
+                            }
+                        }
+                        while (recIndex < recommendations.size) {
+                            shuffledItems.add(recommendations[recIndex])
+                            recIndex++
+                        }
+                        playerConnection.playQueue(
+                            ListQueue(
+                                title = playlist.playlist.name,
+                                items = shuffledItems.mapNotNull { item ->
+                                    when (item) {
+                                        is PlaylistSong -> item.song.toMediaItem()
+                                        is SongItem -> item.toMediaItem(isEnhanced = true)
+                                        else -> null
+                                    }
+                                },
+                            ),
+                        )
+                    } else {
+                        playerConnection.playQueue(
+                            ListQueue(
+                                title = playlist.playlist.name,
+                                items = songs.shuffled().map { it.song.toMediaItem() },
+                            ),
+                        )
+                    }
                 },
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1314,34 +1698,59 @@ fun LocalPlaylistHeader(
                 }
             }
 
-            // Play Button - Larger primary circular button
-            Surface(
-                onClick = {
-                    playerConnection.playQueue(
-                        ListQueue(
-                            title = playlist.playlist.name,
-                            items = songs.map { it.song.toMediaItem() },
-                        ),
-                    )
-                },
-                color = MaterialTheme.colorScheme.primary,
-                shape = CircleShape,
+            Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier.size(72.dp),
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.fillMaxSize(),
+                Surface(
+                    onClick = {
+                        if (isEnhanced && enhancedItems.isNotEmpty()) {
+                            playerConnection.playQueue(
+                                ListQueue(
+                                    title = playlist.playlist.name,
+                                    items = enhancedItems.mapNotNull { item ->
+                                        when (item) {
+                                            is PlaylistSong -> item.song.toMediaItem()
+                                            is SongItem -> item.toMediaItem(isEnhanced = true)
+                                            else -> null
+                                        }
+                                    },
+                                ),
+                            )
+                        } else {
+                            playerConnection.playQueue(
+                                ListQueue(
+                                    title = playlist.playlist.name,
+                                    items = songs.map { it.song.toMediaItem() },
+                                ),
+                            )
+                        }
+                    },
+                    color = MaterialTheme.colorScheme.primary,
+                    shape = CircleShape,
+                    modifier = Modifier.size(72.dp),
                 ) {
-                    Icon(
-                        painter = painterResource(R.drawable.play),
-                        contentDescription = stringResource(R.string.play),
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(32.dp),
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.play),
+                            contentDescription = stringResource(R.string.play),
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                }
+                if (isLoadingEnhancements) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(72.dp),
+                        strokeWidth = 3.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
                     )
                 }
             }
 
-            // Menu Button - Smaller secondary button
             Surface(
                 onClick = {
                     menuState.show {
@@ -1351,6 +1760,9 @@ fun LocalPlaylistHeader(
                             context = context,
                             downloadState = downloadState,
                             onEdit = onShowEditDialog,
+                            isEnhanced = isEnhanced,
+                            onToggleEnhance = onToggleEnhance,
+                            onRefreshEnhance = onRefreshEnhance,
                             onSync = {
                                 scope.launch(Dispatchers.IO) {
                                     val playlistPage =

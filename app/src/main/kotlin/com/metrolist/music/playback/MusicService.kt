@@ -2626,6 +2626,9 @@ class MusicService :
     /**
      * Applies a new shuffle order to the player, maintaining the current item's position.
      * If `shufflePlaylistFirst` is true, it attempts to shuffle original items separately from added items.
+     *
+     * Enhanced (recommended) items are detected by checking `MediaItem.metadata?.isEnhanced`
+     * and are pinned to their natural positions — only original items get shuffled.
      */
     private fun applyShuffleOrder(
         currentIndex: Int,
@@ -2634,10 +2637,26 @@ class MusicService :
     ) {
         if (totalCount == 0) return
 
+        // Collect enhanced indices that should be pinned (not shuffled)
+        val enhancedIndices = (0 until totalCount).filter { i ->
+            try {
+                val item = player.getMediaItemAt(i)
+                item.metadata?.isEnhanced == true
+            } catch (_: Exception) {
+                false
+            }
+        }.toSet()
+
+        val normalIndices = (0 until totalCount)
+            .filter { it != currentIndex && it !in enhancedIndices }
+            .toMutableList()
+
+        val enhancedOrder = enhancedIndices.sorted()
+
         if (shufflePlaylistFirst && originalQueueSize > 0 && originalQueueSize < totalCount) {
             // Shuffle original items and added items separately
-            val originalIndices = (0 until originalQueueSize).filter { it != currentIndex }.toMutableList()
-            val addedIndices = (originalQueueSize until totalCount).filter { it != currentIndex }.toMutableList()
+            val originalIndices = normalIndices.filter { it < originalQueueSize }.toMutableList()
+            val addedIndices = normalIndices.filter { it >= originalQueueSize }.toMutableList()
 
             originalIndices.shuffle()
             addedIndices.shuffle()
@@ -2646,24 +2665,54 @@ class MusicService :
             var pos = 0
             shuffledIndices[pos++] = currentIndex
 
-            if (currentIndex < originalQueueSize) {
-                originalIndices.forEach { shuffledIndices[pos++] = it }
-                addedIndices.forEach { shuffledIndices[pos++] = it }
-            } else {
-                (0 until originalQueueSize).shuffled().forEach { shuffledIndices[pos++] = it }
-                addedIndices.forEach { shuffledIndices[pos++] = it }
+            // Interleave enhanced items at their natural positions
+            for (i in 1 until totalCount) {
+                if (i in enhancedIndices) {
+                    shuffledIndices[i] = i
+                } else if (pos <= currentIndex) {
+                    // pos tracks where we're filling; skip currentIndex since it's already at 0
+                    pos = currentIndex + 1
+                }
             }
+
+            // Use position-based approach: fill non-enhanced, non-current slots
+            val normalOnlyNormalOrder = normalIndices.filter { it < originalQueueSize }.shuffled()
+            val normalOnlyAddedOrder = normalIndices.filter { it >= originalQueueSize }.shuffled()
+            var normalPos = 0
+            var addedPos = 0
+
+            for (i in 1 until totalCount) {
+                if (i in enhancedIndices) continue
+                if (i == currentIndex) continue
+                if (i < originalQueueSize && normalPos < normalOnlyNormalOrder.size) {
+                    shuffledIndices[i] = normalOnlyNormalOrder[normalPos++]
+                } else if (addedPos < normalOnlyAddedOrder.size) {
+                    shuffledIndices[i] = normalOnlyAddedOrder[addedPos++]
+                } else if (normalPos < normalOnlyNormalOrder.size) {
+                    shuffledIndices[i] = normalOnlyNormalOrder[normalPos++]
+                }
+            }
+
             player.setShuffleOrder(DefaultShuffleOrder(shuffledIndices, System.currentTimeMillis()))
         } else {
-            val shuffledIndices = IntArray(totalCount) { it }
-            shuffledIndices.shuffle()
-            // Ensure current item is first in the shuffle order
-            val currentItemIndexInShuffled = shuffledIndices.indexOf(currentIndex)
-            if (currentItemIndexInShuffled != -1) { // Should always be true if totalCount > 0
-                val temp = shuffledIndices[0]
-                shuffledIndices[0] = shuffledIndices[currentItemIndexInShuffled]
-                shuffledIndices[currentItemIndexInShuffled] = temp
+            // Build a valid permutation: currentIndex at position 0, enhanced items pinned,
+            // everything else shuffled into the remaining slots.
+            val shufflable = (0 until totalCount)
+                .filter { it != currentIndex && it !in enhancedIndices }
+                .shuffled()
+
+            val shuffledIndices = IntArray(totalCount)
+            shuffledIndices[0] = currentIndex
+
+            var shufflableIdx = 0
+            for (i in 1 until totalCount) {
+                if (i in enhancedIndices && i != currentIndex) {
+                    shuffledIndices[i] = i
+                } else {
+                    shuffledIndices[i] = shufflable[shufflableIdx++]
+                }
             }
+
             player.setShuffleOrder(DefaultShuffleOrder(shuffledIndices, System.currentTimeMillis()))
         }
     }

@@ -45,11 +45,11 @@ fun Song.toMediaItem(): MediaItem {
         .build()
 }
 
-fun SongItem.toMediaItem() = MediaItem.Builder()
+fun SongItem.toMediaItem(isEnhanced: Boolean = false) = MediaItem.Builder()
     .setMediaId(id)
     .setUri(id)
     .setCustomCacheKey(id)
-    .setTag(toMediaMetadata())
+    .setTag(toMediaMetadata().copy(isEnhanced = isEnhanced))
     .setMediaMetadata(
         androidx.media3.common.MediaMetadata.Builder()
             .setTitle(title)

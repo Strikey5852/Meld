@@ -19,6 +19,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.media3.exoplayer.offline.Download
 import com.metrolist.music.LocalListenTogetherManager
 import com.metrolist.music.R
+import com.metrolist.music.constants.EnablePlaylistEnhanceKey
 import com.metrolist.music.db.entities.Playlist
 import com.metrolist.music.db.entities.PlaylistSong
 import com.metrolist.music.db.entities.Song
@@ -42,6 +45,7 @@ import com.metrolist.music.ui.component.Material3MenuGroup
 import com.metrolist.music.ui.component.Material3MenuItemData
 import com.metrolist.music.utils.PlaylistExporter
 import com.metrolist.music.utils.getExportFileUri
+import com.metrolist.music.utils.rememberPreference
 import com.metrolist.music.utils.saveToPublicDocuments
 import kotlinx.coroutines.launch
 
@@ -60,11 +64,15 @@ fun LocalPlaylistMenu(
     onDownload: () -> Unit,
     onQueue: () -> Unit,
     onDismiss: () -> Unit,
+    isEnhanced: Boolean = false,
+    onToggleEnhance: () -> Unit = {},
+    onRefreshEnhance: () -> Unit = {},
 ) {
     val listenTogetherManager = LocalListenTogetherManager.current
     val isGuest = listenTogetherManager?.isInRoom == true && !listenTogetherManager.isHost
     val coroutineScope = rememberCoroutineScope()
     val localContext = LocalContext.current
+    val (enableEnhance) = rememberPreference(EnablePlaylistEnhanceKey, defaultValue = true)
 
     val (showExportDialog, setShowExportDialog) = remember { mutableStateOf(false) }
 
@@ -126,6 +134,57 @@ fun LocalPlaylistMenu(
 
     val menuItems =
         buildList {
+            if (enableEnhance) {
+                add(
+                    Material3MenuItemData(
+                        title = { Text(stringResource(R.string.enhance)) },
+                        description = { Text(stringResource(R.string.enhance_desc)) },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.auto_awesome),
+                                contentDescription = null,
+                                tint = if (isEnhanced) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = isEnhanced,
+                                onCheckedChange = {
+                                    onToggleEnhance()
+                                    onDismiss()
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.primary,
+                                    checkedTrackColor = MaterialTheme.colorScheme.primaryContainer,
+                                ),
+                            )
+                        },
+                        onClick = {
+                            onToggleEnhance()
+                            onDismiss()
+                        },
+                    ),
+                )
+            }
+
+            if (enableEnhance && isEnhanced) {
+                add(
+                    Material3MenuItemData(
+                        title = { Text(stringResource(R.string.refresh_recommendations)) },
+                        icon = {
+                            Icon(
+                                painter = painterResource(R.drawable.refresh),
+                                contentDescription = null,
+                            )
+                        },
+                        onClick = {
+                            onRefreshEnhance()
+                            onDismiss()
+                        },
+                    ),
+                )
+            }
+
             add(
                 Material3MenuItemData(
                     title = { Text(stringResource(R.string.edit)) },
