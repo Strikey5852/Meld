@@ -208,6 +208,14 @@ private fun songItemToJson(item: com.metrolist.innertube.models.SongItem): JSONO
 }
 
 /**
+ * Marker for a recommendation that was consumed (added to the playlist or discarded)
+ * but whose slot must stay occupied so remaining recommendations don't reflow.
+
+ * The slot is rendered as a zero-height placeholderin the list.
+ */
+private data class RemovedRecommendation(val id: String)
+
+/**
  * Deserializes a [SongItem] from a [JSONObject] previously persisted by [songItemToJson].
  *
  * Used to restore cached recommendations from DataStore on screen load,
@@ -280,6 +288,7 @@ fun LocalPlaylistScreen(
     val enableEnhance by rememberPreference(EnablePlaylistEnhanceKey, defaultValue = true)
     var isEnhanced by rememberSaveable { mutableStateOf(false) }
     var enhancedRecommendations by remember { mutableStateOf<List<com.metrolist.innertube.models.SongItem>>(emptyList()) }
+    var removedRecommendationIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var isLoadingEnhancements by remember { mutableStateOf(false) }
     var enhanceRefreshKey by remember { mutableIntStateOf(0) }
     var effectiveEnhanceInterval by remember { mutableIntStateOf(3) }
@@ -363,14 +372,18 @@ fun LocalPlaylistScreen(
                 isEnhanced = true
                 val entry = root.get(playlistId)
                 if (entry is JSONObject) {
-                    // New format: { "interval": N, "recommendations": [...] }
+                    // New format: { "interval": N, "recommendations": [...], "removed": [...] }
                     effectiveEnhanceInterval = entry.optInt("interval", 3)
                     val arr = entry.getJSONArray("recommendations")
                     enhancedRecommendations = (0 until arr.length()).map { songItemFromJson(arr.getJSONObject(it)) }
+                    removedRecommendationIds = entry.optJSONArray("removed")?.let { removedArr ->
+                        (0 until removedArr.length()).map { removedArr.optString(it) }.filter { it.isNotEmpty() }.toSet()
+                    } ?: emptySet()
                 } else if (entry is JSONArray) {
                     // Legacy format: just an array of recommendations
                     effectiveEnhanceInterval = 3
                     enhancedRecommendations = (0 until entry.length()).map { songItemFromJson(entry.getJSONObject(it)) }
+                    removedRecommendationIds = emptySet()
                 }
             }
         }
@@ -380,7 +393,7 @@ fun LocalPlaylistScreen(
     // Uses a write-if-changed strategy: compares the computed JSON string against
     // the cached raw value to avoid unnecessary DataStore writes on every recomposition.
     // Stores the interval used at fetch time so spacing is preserved across restarts.
-    LaunchedEffect(isEnhanced, enhancedRecommendations, effectiveEnhanceInterval) {
+    LaunchedEffect(isEnhanced, enhancedRecommendations, removedRecommendationIds, effectiveEnhanceInterval) {
         withContext(Dispatchers.IO) {
             val raw = context.dataStore.data.first()[PlaylistEnhanceStateKey] ?: "{}"
             val newRaw = if (isEnhanced && enhancedRecommendations.isNotEmpty()) {
@@ -392,6 +405,7 @@ fun LocalPlaylistScreen(
                 val entry = JSONObject().apply {
                     put("interval", effectiveEnhanceInterval)
                     put("recommendations", JSONArray(enhancedRecommendations.map { songItemToJson(it) }))
+                    put("removed", JSONArray(removedRecommendationIds.toList()))
                 }
                 root.put(playlistId, entry)
                 root.toString()
@@ -414,6 +428,7 @@ fun LocalPlaylistScreen(
 
     val onRefreshEnhance: () -> Unit = {
         enhancedRecommendations = emptyList()
+        removedRecommendationIds = emptySet()
         enhanceRefreshKey++
     }
 
@@ -689,7 +704,7 @@ fun LocalPlaylistScreen(
         }
     }
 
-    val displayItems = remember(isEnhanced, mutableSongs.toList(), enhancedRecommendations, effectiveEnhanceInterval, isSearching, filteredSongs, enableEnhance) {
+    val displayItems = remember(isEnhanced, mutableSongs.toList(), enhancedRecommendations, removedRecommendationIds, effectiveEnhanceInterval, isSearching, filteredSongs, enableEnhance) {
         if (enableEnhance && isEnhanced && enhancedRecommendations.isNotEmpty() && mutableSongs.isNotEmpty() && !isSearching) {
             val result = mutableListOf<Any>()
             var recIndex = 0
@@ -697,7 +712,8 @@ fun LocalPlaylistScreen(
                 result.add(song)
                 if ((i + 1) % effectiveEnhanceInterval == 0) {
                     if (recIndex < enhancedRecommendations.size) {
-                        result.add(enhancedRecommendations[recIndex])
+                        val rec = enhancedRecommendations[recIndex]
+                        result.add(if (rec.id in removedRecommendationIds) RemovedRecommendation(rec.id) else rec)
                         recIndex++
                     }
                 }
@@ -800,6 +816,7 @@ fun LocalPlaylistScreen(
                     when (item) {
                         is PlaylistSong -> "original_${item.map.id}"
                         is SongItem -> "recommended_${item.id}"
+                        is RemovedRecommendation -> "placeholder_${item.id}"
                         else -> "unknown_${item.hashCode()}"
                     }
                 },
@@ -994,6 +1011,12 @@ fun LocalPlaylistScreen(
                         }
                     }
 
+                    is RemovedRecommendation -> {
+                        // Zero-height placeholder: keeps the consumed recommendation's slot occupied
+                        // so remaining recommendations don't move up to earlier song boundaries.
+
+                        Box(modifier = Modifier.animateItem().height(0.dp))
+                    }
                     is SongItem -> {
                         val songItem = item
                         val isActive = mediaMetadata?.id == songItem.id
@@ -1035,6 +1058,8 @@ fun LocalPlaylistScreen(
                                     Row {
                                         IconButton(
                                             onClick = {
+                                                removedRecommendationIds = removedRecommendationIds + songItem.id
+
                                                 coroutineScope.launch(Dispatchers.IO) {
                                                     val currentPlaylist = playlist ?: return@launch
                                                     try {
@@ -1068,7 +1093,7 @@ fun LocalPlaylistScreen(
                                         }
                                         IconButton(
                                             onClick = {
-                                                enhancedRecommendations = enhancedRecommendations.filter { it.id != songItem.id }
+                                                removedRecommendationIds = removedRecommendationIds + songItem.id
                                             },
                                         ) {
                                             Icon(
